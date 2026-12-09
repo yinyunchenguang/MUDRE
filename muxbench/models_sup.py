@@ -1,37 +1,3 @@
-"""Supervised / semi-supervised multiplex backbones: HAN, SeHGNN, GRAF.
-
-These three replace the self-supervised pair (DMGI, HDMI).  All of them take
-labels during training, so the benchmark no longer has to convert an
-unsupervised embedding model into a classifier -- the conversion was measured
-to erase the method-specific representation (CKA(pre, post) = 0.17-0.46).
-
-Sources (structure followed, code not vendored):
-  HAN    : Wang et al., WWW'19, Jhy1993/HAN -- per-metapath propagation +
-           semantic-level attention (utils/layers.py, models/gat.py).
-  SeHGNN : Yang et al., AAAI'23, ICT-GIMLab/SeHGNN -- precomputed multi-hop
-           mean propagation, per-metapath linear projection, transformer
-           semantic fusion (hgb/model.py).
-  GRAF   : Kesimoglu & Bozdag, Sci Rep'24, bozdaglab/GRAF -- node-level
-           (neighbour) attention + association-level attention, network
-           fusion into one weighted graph, GCN downstream (GRAF.py).
-
-Documented deviations from the original code, all forced by a CPU-only,
-8 GB budget and by our fixed (X, {A_l}) input contract:
-
-  HAN    : the node-level GAT is replaced by GCN propagation inside each
-           metapath.  The 4.3M-edge PLP layer makes full-neighbourhood
-           attention infeasible in memory; semantic-level attention -- the
-           part that fuses layers, and therefore the part that makes this
-           backbone different from the others -- is kept exactly.
-  SeHGNN : the two-stage feature projection (num_hops*F -> F -> hid) is
-           collapsed to num_hops*F -> hid, which keeps the FLOP count and
-           the parameter count comparable to the other backbones.
-  GRAF   : association attention comes from a GAT trained for a short warm-up
-           instead of ten averaged HAN runs; neighbour attention is computed
-           on a fixed K-neighbour sample per node (the dense metapath layer
-           has ~1k neighbours per node); edges outside the sample receive the
-           layer's mean attention.
-"""
 import math
 
 import numpy as np
@@ -41,12 +7,7 @@ import torch.nn.functional as F
 
 from .models import GCNLayer, SemanticAttention
 
-
-# --------------------------------------------------------------------------
-# sparse helpers
-# --------------------------------------------------------------------------
 def sym_norm(adj, add_self=True):
-    """D^{-1/2}(A+I)D^{-1/2} in torch sparse, from a raw adjacency."""
     adj = adj.coalesce()
     n = adj.shape[0]
     idx, val = adj.indices(), adj.values()
@@ -61,9 +22,7 @@ def sym_norm(adj, add_self=True):
     return torch.sparse_coo_tensor(out.indices(), out.values() * dinv[i] * dinv[j],
                                    (n, n)).coalesce()
 
-
 def row_norm(adj):
-    """D^{-1}(A+I): the mean aggregator SeHGNN propagates with."""
     adj = adj.coalesce()
     n = adj.shape[0]
     idx, val = adj.indices(), adj.values()
@@ -76,9 +35,7 @@ def row_norm(adj):
     return torch.sparse_coo_tensor(out.indices(), out.values() * dinv[out.indices()[0]],
                                    (n, n)).coalesce()
 
-
 def sample_edges(adj, k, seed=0):
-    """At most k random in-neighbours per row, as (row, col).  Deterministic."""
     adj = adj.coalesce()
     row, col = adj.indices()
     n = adj.shape[0]
@@ -92,10 +49,7 @@ def sample_edges(adj, k, seed=0):
     keep = order[rank < k]
     return row[keep], col[keep]
 
-
 class SparseGAT(nn.Module):
-    """Single-head GAT over a sampled neighbourhood."""
-
     def __init__(self, in_dim, out_dim, k=25, dropout=0.5):
         super().__init__()
         self.lin = nn.Linear(in_dim, out_dim, bias=False)
@@ -118,10 +72,6 @@ class SparseGAT(nn.Module):
             0, row, alpha.unsqueeze(-1) * h[col])
         return F.elu(out), (row, col, alpha)
 
-
-# --------------------------------------------------------------------------
-# 1. HAN (WWW'19)
-# --------------------------------------------------------------------------
 class HANEncoder(nn.Module):
     needs_pretrain = False
 
@@ -144,13 +94,7 @@ class HANEncoder(nn.Module):
         hs = [self.gcn[i](x, norms[i]) for i in range(self.n_layers)]
         return self.att(hs)
 
-
-# --------------------------------------------------------------------------
-# 2. SeHGNN (AAAI'23)
-# --------------------------------------------------------------------------
 class SeTransformer(nn.Module):
-    """The transformer-based semantic fusion of SeHGNN, ported verbatim."""
-
     def __init__(self, n_channels, num_heads=1, att_drop=0.0):
         super().__init__()
         self.q = nn.Linear(n_channels, n_channels // 4)
@@ -161,13 +105,12 @@ class SeTransformer(nn.Module):
 
     def forward(self, x):
         B, M, C = x.shape
-        f = self.q(x).unsqueeze(1)          # [B, 1, M, C/4]
+        f = self.q(x).unsqueeze(1)
         g = self.k(x).unsqueeze(1).transpose(-1, -2)
         h = self.v(x).unsqueeze(1)
         beta = F.softmax(f @ g / math.sqrt(f.size(-1)), dim=-1)
         beta = self.att_drop(beta)
         return (self.gamma * (beta @ h)).squeeze(1) + x
-
 
 class SeHGNNEncoder(nn.Module):
     needs_pretrain = False
@@ -207,13 +150,7 @@ class SeHGNNEncoder(nn.Module):
         z = self.fusion(z)
         return self.fc(z.reshape(x.shape[0], -1))
 
-
-# --------------------------------------------------------------------------
-# 3. GRAF (Sci Rep'24)
-# --------------------------------------------------------------------------
 class GRAFEncoder(nn.Module):
-    """Neighbour attention + association attention -> one fused weighted graph."""
-
     needs_pretrain = False
 
     def __init__(self, in_dim, hid, n_layers, dropout=0.5, k=25, warmup=30):
@@ -227,7 +164,6 @@ class GRAFEncoder(nn.Module):
         self.gc2 = GCNLayer(hid, hid, dropout)
         self.register_buffer("fused_idx", None)
         self.register_buffer("fused_val", None)
-        # kept outside the state dict: (re)built by prepare / refresh_fused
         self.parts = None
         self.beta = None
         self.n_nodes = None
@@ -235,13 +171,6 @@ class GRAFEncoder(nn.Module):
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
                               missing_keys, unexpected_keys, error_msgs):
-        """The fused graph is itself a buffer; copy it by reference.
-
-        A freshly built encoder has these buffers set to None, so the default
-        loader would try to `copy_` a 4M-entry index into None and fail.  The
-        keys are removed from the dict, handed over directly, and the
-        resulting missing-key report is filtered.
-        """
         moved = {}
         for k in ("fused_idx", "fused_val"):
             key = prefix + k
@@ -254,7 +183,6 @@ class GRAFEncoder(nn.Module):
             if prefix + k in missing_keys:
                 missing_keys.remove(prefix + k)
 
-    # -- stage 1: learn the attentions, fuse the layers --------------------
     def prepare(self, model, data, cfg, adjs):
         x, y = data.x, data.y
         tr = torch.from_numpy(np.asarray(data.train_idx, dtype=np.int64))
@@ -277,7 +205,7 @@ class GRAFEncoder(nn.Module):
                 hs.append(h)
                 infos.append(info)
             w = [self.att.A[i](hs[i]) for i in range(self.n_layers)]
-            beta = F.softmax(torch.cat(w, -1), dim=-1).mean(0)      # [L]
+            beta = F.softmax(torch.cat(w, -1), dim=-1).mean(0)
 
             parts = []
             n = x.shape[0]
@@ -285,11 +213,7 @@ class GRAFEncoder(nn.Module):
                 a = adjs[i].coalesce()
                 r, c = a.indices()
                 base = alpha.mean().clamp_min(1e-4)
-                # beta is kept out of the per-layer parts so that it stays a free
-                # relation-level variable: fused(beta) = sum_l beta_l * parts_l
                 weights = torch.full((a._nnz(),), float(base), device=x.device)
-                # coalesce() sorts by (row, col), so r * n + c is sorted and a
-                # searchsorted keyed on the same value finds each sampled edge
                 keys = r * n + c
                 q = row * n + col
                 pos = torch.searchsorted(keys, q).clamp(max=a._nnz() - 1)
@@ -300,15 +224,7 @@ class GRAFEncoder(nn.Module):
 
             self._bake(parts, beta, n)
 
-    # -- the fusion weights as a free relation-level variable --------------
     def _bake(self, parts, beta, n):
-        """Keep the per-layer parts and the fusion weights separately.
-
-        Bakes the same fused adjacency as before so the checkpoint stays
-        compatible, but also retains `parts`, which lets `fuse(beta)` rebuild
-        the fusion under a different beta -- that is the relation-level handle
-        a backbone with no per-relation parameters would otherwise lack.
-        """
         self.parts = [p.coalesce() for p in parts]
         self.beta = beta.detach().clone()
         self.n_nodes = int(n)
@@ -321,7 +237,6 @@ class GRAFEncoder(nn.Module):
         self.fused_val = fused.values()
 
     def set_beta(self, beta):
-        """Override the fusion weights; None restores the baked ones."""
         self._beta_override = None if beta is None else beta.clone()
 
     def fuse(self, beta=None):
@@ -332,17 +247,10 @@ class GRAFEncoder(nn.Module):
         out = self.parts[0] * b[0]
         for i in range(1, len(self.parts)):
             out = out + self.parts[i] * b[i]
-        # weights can go negative under a gate step; keep the magnitude so the
-        # symmetric normalisation stays well defined
         return torch.sparse_coo_tensor(out.indices(), out.values().abs(),
                                        out.shape).coalesce()
 
     def norm_fused(self, x, adjs=None):
-        """The fused, symmetrically normalised adjacency.
-
-        Falls back to an unweighted layer average if `prepare` has not run,
-        which only happens when the encoder is used outside `fit`.
-        """
         if self.fused_idx is None:
             a = sym_norm(adjs[0])
             for adj in adjs[1:]:
@@ -354,7 +262,6 @@ class GRAFEncoder(nn.Module):
     def encode(self, x, adjs):
         a = self.norm_fused(x, adjs)
         return self.gc2(self.gc1(x, a), a)
-
 
 BACKBONES = {
     "han": HANEncoder,

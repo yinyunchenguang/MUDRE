@@ -1,4 +1,3 @@
-"""Model wrapper, training loops and evaluation helpers."""
 import copy
 import time
 
@@ -13,26 +12,14 @@ from .models_sup import BACKBONES as _SUPERVISED
 
 BACKBONES = {**_SELFSUP, **_SUPERVISED}
 RAW_ADJ = {"han", "sehgnn", "graf"}
-# dropout used by each architecture; everything else
-# (hid, lr, wd, epochs, patience) stays shared across backbones
 BACKBONE_DROPOUT = {"han": 0.5, "sehgnn": 0.7, "graf": 0.3}
 
-
 class LayerList(list):
-    """Adjacency list that also carries a per-call cache.
-
-    SeHGNN and HAN precompute propagation on first use; keying the cache on the
-    list object means a new graph (G\\u, a shard) never reads a stale entry.
-    """
-
     def __init__(self, items):
         super().__init__(items)
         self.cache = {}
 
-
 class MuxModel(nn.Module):
-    """Backbone encoder + linear classification head."""
-
     def __init__(self, encoder, hid, n_classes):
         super().__init__()
         self.encoder = encoder
@@ -44,7 +31,6 @@ class MuxModel(nn.Module):
 
     def head_from_emb(self, emb):
         return self.head(emb)
-
 
 def build_model(backbone, data, hid=64, dropout=0.5, device=None):
     device = data.x.device if device is None else device
@@ -65,19 +51,10 @@ def build_model(backbone, data, hid=64, dropout=0.5, device=None):
         raise ValueError(backbone)
     return MuxModel(enc, hid, data.num_classes).to(device)
 
-
 def self_scale(backbone):
-    """DMGI / HDMI add 3I before normalisation (args.sc=3.0 in both repos)."""
     return 3.0 if backbone in ("dmgi", "hdmi") else 1.0
 
-
 def get_adjs(data, backbone):
-    """Adjacencies in the form the backbone expects.
-
-    The supervised trio normalises internally (each of them uses a different
-    rule: symmetric for HAN/GRAF, row-mean for SeHGNN), so they get the raw
-    layers with self-loops added by their own encoders.
-    """
     if backbone in RAW_ADJ:
         from .data import to_torch_sparse
         items = [to_torch_sparse(data.raw_adjs[ln].astype(np.float32))
@@ -86,12 +63,10 @@ def get_adjs(data, backbone):
         items = list(data.adjs(add_self=True, self_scale=self_scale(backbone)).values())
     return LayerList([a.to(data.x.device) for a in items])
 
-
 @torch.no_grad()
 def logits_on(model, x, adjs):
     model.eval()
     return model(x, adjs)[0]
-
 
 def accuracy(logits, y, idx):
     if len(idx) == 0:
@@ -99,13 +74,7 @@ def accuracy(logits, y, idx):
     pred = logits[idx].argmax(-1)
     return float((pred == y[idx].to(pred.device)).float().mean())
 
-
 def class_weights(data, idx, cfg=None):
-    """Inverse-frequency class weights, mean 1; None for balanced data.
-
-    With `class_weight="auto"` (the default), weights are applied only when
-    the rarest class is at least four times rarer than the commonest.
-    """
     mode = str((cfg or {}).get("class_weight", "auto")).lower()
     if mode in ("none", "false", "0", "off"):
         return None
@@ -117,34 +86,28 @@ def class_weights(data, idx, cfg=None):
     return torch.tensor(cnt.sum() / (len(cnt) * np.maximum(cnt, 1.0)),
                         dtype=torch.float32, device=data.x.device)
 
-
 def _sel(idx):
-    """Index tensor from an index array or a boolean mask."""
     if isinstance(idx, torch.Tensor) and idx.dtype == torch.bool:
         return torch.nonzero(idx, as_tuple=False).squeeze(1)
     if isinstance(idx, np.ndarray) and idx.dtype == bool:
         return torch.from_numpy(np.nonzero(idx)[0])
     return torch.as_tensor(np.asarray(idx, dtype=np.int64))
 
-
 def ce_loss(logits, data, idx, cfg=None, weight=None, reduction="mean"):
-    """Class-weighted cross-entropy on the node subset `idx`."""
     sel = _sel(idx)
     if weight is None:
         weight = class_weights(data, sel.numpy(), cfg)
     return F.cross_entropy(logits[sel], data.y[sel].to(logits.device), weight=weight,
                            reduction=reduction)
 
-
 def train_supervised(model, data, cfg, train_idx=None, adjs=None, x=None,
                      max_epochs=None, verbose=False):
-    """Cross-entropy training with early stopping on validation macro-F1."""
     x = data.x if x is None else x
     adjs = get_adjs(data, cfg["backbone"]) if adjs is None else adjs
     tr = data.train_idx if train_idx is None else np.asarray(train_idx)
     tr = torch.from_numpy(np.asarray(tr, dtype=np.int64))
     va = torch.from_numpy(np.asarray(data.val_idx, dtype=np.int64))
-    if len(va) == 0:          # shard subgraphs carry no validation split
+    if len(va) == 0:
         va = tr
 
     opt = torch.optim.Adam(model.parameters(), lr=cfg["lr"], weight_decay=cfg["wd"])
@@ -161,11 +124,6 @@ def train_supervised(model, data, cfg, train_idx=None, adjs=None, x=None,
         model.eval()
         with torch.no_grad():
             logits, _ = model(x, adjs)
-            # On an imbalanced split accuracy is maximised by the constant
-            # predictor, so it cannot be the criterion that decides when the
-            # model has learned -- there macro-F1 is used instead.  Balanced
-            # datasets keep accuracy, which is what every earlier checkpoint
-            # in the benchmark was selected on.
             val = (macro_f1(logits, data.y, va) if weight is not None
                    else accuracy(logits, data.y, va))
         if val > best_val:
@@ -181,9 +139,7 @@ def train_supervised(model, data, cfg, train_idx=None, adjs=None, x=None,
         model.load_state_dict(best_state)
     return model
 
-
 def pretrain(model, data, cfg, epochs=None):
-    """Self-supervised pretraining for DMGI / HDMI (original objectives)."""
     if not getattr(model.encoder, "needs_pretrain", False):
         return model
     x = data.x
@@ -208,14 +164,12 @@ def pretrain(model, data, cfg, epochs=None):
         model.load_state_dict(best_state)
     return model
 
-
 def fit(backbone, data, cfg, seed=0, verbose=False):
     torch.manual_seed(seed)
     np.random.seed(seed)
     model = build_model(backbone, data, hid=cfg["hid"], dropout=cfg["dropout"])
     adjs = get_adjs(data, backbone)
     if hasattr(model.encoder, "prepare"):
-        # GRAF learns its attentions in a warm-up, then freezes the fused graph
         model.encoder.prepare(model, data, cfg, adjs)
     if getattr(model.encoder, "needs_pretrain", False):
         pretrain(model, data, cfg)

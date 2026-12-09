@@ -1,17 +1,3 @@
-"""Run one node-unlearning request: Retrain, MuDRE, and their distances.
-
-A request deletes ``ratio`` of the training nodes, class-stratified, and every
-incident edge of those nodes in every relation layer.  All models are evaluated
-on the cleaned graph; the gold reference is a model retrained from scratch on
-the cleaned graph.
-
-Usage
------
-    python3 run.py --dataset acm --backbone han --seed 1 --ratio 0.1
-    python3 run.py --dataset dblp --backbone hdmi --methods mudre   # skip retrain
-
-Output: a JSON record plus a one-line-per-method table on stdout.
-"""
 import argparse
 import json
 import os
@@ -29,7 +15,6 @@ from muxbench.unlearn.base import select_forget, train_from_scratch
 CFG = dict(hid=32, dropout=0.3, lr=0.02, wd=5e-4, epochs=120, patience=30,
            pretrain_lr=1e-3, pretrain_epochs=60, pretrain_patience=20,
            shard_pretrain_epochs=40, target_class=False, class_weight='auto')
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
@@ -112,7 +97,6 @@ def main():
               f"{100*m['FA']:6.2f} {dfa:6.2f} {100*m['MIA']:6.2f} {dmia:6.2f} "
               f"{m.get('seconds', 0):7.1f}")
     print(f'saved {path}')
-
 
 if __name__ == '__main__':
     main()

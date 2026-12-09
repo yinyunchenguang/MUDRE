@@ -1,4 +1,3 @@
-"""Multiplex graph data containers and loading."""
 import copy
 import json
 import os
@@ -7,14 +6,11 @@ import numpy as np
 import scipy.sparse as sp
 import torch
 
-
 def _sparse_from_npz(npz, prefix=""):
     shape = tuple(npz[f"{prefix}shape"])
     return sp.csr_matrix((npz[f"{prefix}data"], npz[f"{prefix}indices"], npz[f"{prefix}indptr"]), shape=shape)
 
-
 def normalize_adj(adj, add_self=True, self_scale=1.0):
-    """Symmetric normalisation D^{-1/2}(A+sI)D^{-1/2} (as in DMGI / HDMI)."""
     adj = sp.csr_matrix(adj, dtype=np.float32)
     if add_self:
         adj = adj + sp.eye(adj.shape[0], dtype=np.float32) * self_scale
@@ -24,17 +20,13 @@ def normalize_adj(adj, add_self=True, self_scale=1.0):
     d = sp.diags(d_inv_sqrt)
     return (d @ adj @ d).tocsr().astype(np.float32)
 
-
 def to_torch_sparse(adj):
     adj = adj.tocoo()
     idx = torch.from_numpy(np.vstack([adj.row, adj.col]).astype(np.int64))
     val = torch.from_numpy(adj.data.astype(np.float32))
     return torch.sparse_coo_tensor(idx, val, adj.shape).coalesce()
 
-
 class MultiplexData:
-    """One multiplex graph: shared node set, several relation layers."""
-
     def __init__(self, root, name):
         self.root = root
         self.name = name
@@ -82,15 +74,6 @@ class MultiplexData:
         return out
 
     def without_edges(self, nodes, layers=None):
-        """Graph with every edge incident to `nodes` removed in the given layers.
-
-        `layers=None` removes them in *all* layers, which is the standard node
-        unlearning request: a deleted node neither sends nor receives messages,
-        so it has no influence on the model.  Passing a subset keeps the node
-        connected in the remaining layers -- the request type that only exists
-        on a multiplex graph (layer-wise deletion).  The original graph stays
-        reachable as `.orig` for inference-time evaluation.
-        """
         nodes = np.asarray(nodes, dtype=np.int64)
         sel = self.layer_names if layers is None else [l for l in layers
                                                        if l in self.raw_adjs]
@@ -108,7 +91,6 @@ class MultiplexData:
         return new
 
     def subset_graph(self, nodes):
-        """Induced subgraph on `nodes` (relabelled 0..k-1), for sharded methods."""
         nodes = np.asarray(nodes)
         remap = -np.ones(self.num_nodes, dtype=np.int64)
         remap[nodes] = np.arange(len(nodes))
@@ -131,7 +113,6 @@ class MultiplexData:
             sub.__dict__[split] = remap[getattr(self, split)]
             sub.__dict__[split] = sub.__dict__[split][sub.__dict__[split] >= 0].astype(np.int64)
         return sub
-
 
 def load(root, name):
     return MultiplexData(root, name)

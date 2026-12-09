@@ -1,23 +1,3 @@
-"""MuDRE: drift-guided relation editing for multiplex node unlearning.
-
-The method re-fits a small adapter on a *frozen* pre-trained multiplex encoder.
-Only backbones whose encoder decomposes into per-relation views are supported
-(``han``, ``sehgnn``, ``hdmi``): ``views`` encodes each relation separately and
-``fuse`` replays the backbone's own fusion, so a zero-initialised adapter is
-exactly the base model at step 0.
-
-Two objectives are optimised for a fixed number of steps, with the best
-feasible step selected on a held-out validation split:
-
-* keep  -- KL to the frozen teacher on the retained training nodes, plus a
-           normalised logit MSE;
-* erase -- per-class, per-coordinate quantile matching of a 3-D prediction
-           signature (CE, entropy, margin) against same-class reference nodes
-           drawn from validation. Equal weights, no random projection.
-
-The selected adapter must stay within ``f1_tolerance`` of the base model's
-validation F1 and within ``ce_increase`` of its validation CE.
-"""
 import copy
 import time
 
@@ -32,10 +12,7 @@ from torch import nn
 from ..train import get_adjs
 from .base import k_hop_nodes
 
-
-
 def split_class(idx, y, rng, fraction):
-    """Class-stratified split of ``idx`` into two disjoint parts."""
     left, right = [], []
     for c in np.unique(y[idx]):
         z = rng.permutation(idx[y[idx] == c])
@@ -44,14 +21,11 @@ def split_class(idx, y, rng, fraction):
         right.extend(z[cut:])
     return np.asarray(left), np.asarray(right)
 
-
 def empty_graph(data):
-    """Same node set and features, no edges in any relation."""
     g = copy.copy(data)
     g.raw_adjs = {k: sp.csr_matrix(a.shape, dtype=np.float32)
                   for k, a in data.raw_adjs.items()}
     return g
-
 
 def forward(model, data, bb, x=None):
     model.eval()
@@ -61,13 +35,11 @@ def forward(model, data, bb, x=None):
         raise ValueError('non-finite model output')
     return lg.detach().cpu().numpy(), em.detach().cpu().numpy()
 
-
 CFG = dict(steps=80, seed=87143, slices=32, shrink_pseudocount=20., kernel_bandwidth=1.,
            reference_std_floor=.1, depth=3, bottleneck=16, experts=3, lr=.003,
            lambda_beh=1., clip=5., f1_tolerance=.03, ce_increase=.10,
            selection_accuracy_weight=1.)
 SUPPORTED = ('han', 'sehgnn', 'hdmi')
-
 
 def signature(lg, y):
     lp = lg.log_softmax(-1)
@@ -77,10 +49,8 @@ def signature(lg, y):
     margin = lp.gather(1, y[:, None]).squeeze(1) - torch.logsumexp(lp.masked_fill(mask, -torch.inf), 1)
     return torch.stack([ce, entropy, margin], 1)
 
-
 def descriptor(logits, y):
     return torch.cat([signature(logits, y), logits.softmax(1).sort(1).values], 1)
-
 
 def views(base, x, adjs, bb):
     e = base.encoder
@@ -91,7 +61,6 @@ def views(base, x, adjs, bb):
     if bb == 'hdmi':
         return torch.stack([g(x, a) for g, a in zip(e.gcn_list, adjs)], 1)
     raise ValueError(f'{bb} has no view-decomposable encoder')
-
 
 def fuse(base, h, bb):
     e = base.encoder
@@ -106,7 +75,6 @@ def fuse(base, h, bb):
         return e.combine_att(list(h.unbind(1)))
     raise ValueError(bb)
 
-
 class RelationBlock(nn.Module):
     def __init__(self, dim, bottleneck):
         super().__init__()
@@ -118,7 +86,6 @@ class RelationBlock(nn.Module):
     def forward(self, h):
         c = h.mean(1, keepdim=True).expand_as(h)
         return self.up(F.gelu(self.down(torch.cat([h, c], -1))))
-
 
 class DriftEditor(nn.Module):
     def __init__(self, base, bb, gate, depth, bottleneck, experts):
@@ -162,7 +129,6 @@ class DriftEditor(nn.Module):
         lg, z, _ = self.from_views(views(self.base, x, adjs, self.bb))
         return lg, z
 
-
 def fingerprint(model):
     h = __import__('hashlib').sha256()
     for k, v in model.state_dict().items():
@@ -170,9 +136,7 @@ def fingerprint(model):
         h.update(v.detach().cpu().contiguous().numpy().tobytes())
     return h.hexdigest()
 
-
 def setup(base, data, f, bb):
-    """Fixed reference pool, relation-drift gate, and teacher outputs."""
     y = data.y.numpy()
     target, rest = split_class(data.val_idx, y, np.random.RandomState(5021), .5)
     select, util = split_class(rest, y, np.random.RandomState(5022), .5)
@@ -208,7 +172,6 @@ def setup(base, data, f, bb):
                 teacher=lg, teacher_iso=il, adaptive=adaptive, uniform=uniform, mean=mean, std=std,
                 directions=directions, scales=scales)
 
-
 def observe(model, data, ctx):
     with torch.no_grad():
         lg, _, _ = model.from_views(ctx['hs'])
@@ -234,19 +197,16 @@ def observe(model, data, ctx):
                     val_F1_macro=float(f1_score(yy[idx], pred, average='macro', zero_division=0)),
                     validation_ce=float(F.cross_entropy(lg[idx], yt[idx])))
 
-
 def feasible(s, b):
     return (all(abs(s['val_F1_' + a] - b['val_F1_' + a]) <= CFG['f1_tolerance'] + 1e-10
                 for a in ['micro', 'macro'])
             and s['validation_ce'] <= b['validation_ce'] * (1 + CFG['ce_increase']) + 1e-8)
-
 
 def covariates(data):
     x = data.x.detach().cpu().double()
     degree = np.column_stack([np.log1p(np.asarray(a.getnnz(axis=1)).ravel()) for a in data.raw_adjs.values()])
     return torch.cat([torch.from_numpy(degree), x.norm(dim=1)[:, None],
                       torch.log1p((x != 0).sum(1).double())[:, None], x.mean(1)[:, None]], 1)
-
 
 def weighted_quantile(values, weights, quantiles):
     ordered, idx = values.sort(dim=0)
@@ -258,16 +218,7 @@ def weighted_quantile(values, weights, quantiles):
         cols.append(torch.from_numpy(np.interp(quantiles.numpy(), pj.numpy(), oj.numpy())))
     return torch.stack(cols, 1)
 
-
 def prepare(data, ctx):
-    """Per-coordinate quantile targets from same-class reference nodes.
-
-    References are validation nodes of the deleted nodes' classes. For each
-    class, the empirical quantiles of the reference signatures are taken at
-    |F_c| equally spaced levels, after scaling each coordinate by its
-    within-class standard deviation. Coordinates are weighted equally and no
-    random projection is used.
-    """
     y = data.y.cpu().numpy()
     original = signature(ctx['teacher_iso'].cpu(), data.y.cpu()).detach()
     targets = {}
@@ -280,10 +231,7 @@ def prepare(data, ctx):
         targets[int(c)] = dict(fi=fi, scale=scales, quantile=quantile)
     return dict(targets=targets)
 
-
 def objective(model, data, ctx, prep):
-    """Keep term: KL + normalised logit MSE. Erase term: per-class,
-    per-coordinate matching of the reference quantiles."""
     lg = model.from_views(ctx['hs'])[0]
     il = model.from_views(ctx['hi'])[0]
     keep = F.kl_div(lg[ctx['keep']].log_softmax(1), ctx['teacher'][ctx['keep']].softmax(1),
@@ -297,9 +245,7 @@ def objective(model, data, ctx, prep):
         terms.append((z.sort(0).values - entry['quantile'].to(sig.device)).square().mean())
     return keep, torch.stack(terms).mean()
 
-
 def train(base, data, f, bb, gate=None):
-    """Train the MuDRE adapter and return the model with its training record."""
     t0 = time.perf_counter()
     ctx = setup(base, data, f, bb)
     if gate is not None:
@@ -347,7 +293,6 @@ def train(base, data, f, bb, gate=None):
                   training=training, oracle_access=False, config=dict(CFG),
                   seconds=time.perf_counter() - t0)
     return model, record
-
 
 def run_unit(base, data, forget, bb):
     model, record = train(base, data, np.asarray(forget), bb)
