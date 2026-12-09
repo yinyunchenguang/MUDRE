@@ -22,8 +22,8 @@ def main():
     ap.add_argument('--data', default='data/processed')
     ap.add_argument('--dataset', default='acm', choices=['acm', 'dblp', 'amazon'])
     ap.add_argument('--backbone', default='han', choices=['han', 'hdmi'])
-    ap.add_argument('--seed', type=int, default=1,
-                    help='model seed and request seed (1 is the shipped default)')
+    ap.add_argument('--seed', type=int, default=0,
+                    help='model seed and request seed (default: 0)')
     ap.add_argument('--ratio', type=float, default=0.1,
                     help='fraction of training nodes to delete')
     ap.add_argument('--methods', default='base,retrain,mudre')
@@ -36,12 +36,12 @@ def main():
     t0 = time.perf_counter()
     base = fit(a.backbone, data, cfg, seed=a.seed)
     base_s = time.perf_counter() - t0
-    with torch.no_grad():
-        base_logits = base(data.x, get_adjs(data, a.backbone))[0]
 
     forget = select_forget(data, a.ratio, seed=a.seed)
     served = data.without_edges(forget)
     keep = np.setdiff1d(data.train_idx, forget)
+    with torch.no_grad():
+        base_logits = base(served.x, get_adjs(served, a.backbone))[0]
     print(f'{a.dataset}/{a.backbone} seed {a.seed} ratio {a.ratio:g}: '
           f'{len(forget)} nodes deleted (of {len(data.train_idx)} training nodes)')
 

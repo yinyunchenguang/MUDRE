@@ -5,4 +5,5 @@ venv/
 runs/
 *.egg-info/
 .DS_Store
-runs_seed1/
+runs_seed0/
+seedsearch/
