@@ -1,0 +1,34 @@
+{
+  "name": "acm",
+  "num_nodes": 4025,
+  "num_features": 1804,
+  "num_classes": 3,
+  "classes": [
+    "Database",
+    "Wireless",
+    "DataMining"
+  ],
+  "layers": {
+    "PAP": 26917.0,
+    "PLP": 2173003.0
+  },
+  "layer_homophily": {
+    "PAP": 0.8085224950774603,
+    "PLP": 0.6399618408258065
+  },
+  "class_counts": [
+    1994,
+    970,
+    1061
+  ],
+  "split_sizes": [
+    805,
+    402,
+    2818
+  ],
+  "layer_definitions": {
+    "PAP": "paper-author-paper co-authorship",
+    "PLP": "paper-keyword-paper shared keyword labels"
+  },
+  "provenance": "reconstructed from github.com/Jhy1993/HAN raw data"
+}
