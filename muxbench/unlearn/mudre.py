@@ -10,7 +10,6 @@ from sklearn.metrics import f1_score
 from torch import nn
 
 from ..train import get_adjs
-from .base import k_hop_nodes
 
 def split_class(idx, y, rng, fraction):
     left, right = [], []
@@ -35,9 +34,8 @@ def forward(model, data, bb, x=None):
         raise ValueError('non-finite model output')
     return lg.detach().cpu().numpy(), em.detach().cpu().numpy()
 
-CFG = dict(steps=80, seed=87143, slices=32, shrink_pseudocount=20., kernel_bandwidth=1.,
-           reference_std_floor=.1, depth=3, bottleneck=16, experts=3, lr=.003,
-           lambda_beh=1., clip=5., f1_tolerance=.03, ce_increase=.10,
+CFG = dict(steps=80, seed=87143, reference_std_floor=.1, depth=3, bottleneck=16, experts=3,
+           lr=.003, lambda_beh=1., clip=5., f1_tolerance=.03, ce_increase=.10,
            selection_accuracy_weight=1.)
 SUPPORTED = ('han', 'sehgnn', 'hdmi')
 
@@ -48,9 +46,6 @@ def signature(lg, y):
     mask = F.one_hot(y, lg.shape[1]).bool()
     margin = lp.gather(1, y[:, None]).squeeze(1) - torch.logsumexp(lp.masked_fill(mask, -torch.inf), 1)
     return torch.stack([ce, entropy, margin], 1)
-
-def descriptor(logits, y):
-    return torch.cat([signature(logits, y), logits.softmax(1).sort(1).values], 1)
 
 def views(base, x, adjs, bb):
     e = base.encoder
@@ -100,9 +95,6 @@ class DriftEditor(nn.Module):
         l = self.gate.shape[1]
         self.fused = nn.Parameter(torch.zeros(d, d))
         self.fused_bias = nn.Parameter(torch.zeros(d))
-        self.register_buffer('selected_expert', torch.tensor(-1, dtype=torch.long))
-        self.register_buffer('route_reference', torch.zeros(len(self.gate), experts))
-        self.register_buffer('route_projection', torch.eye(d + l + 1))
         self.blocks = nn.ModuleList([RelationBlock(d, bottleneck)])
         self.router = nn.Linear(d + l, experts)
         self.depth_router = nn.Linear(d + l, depth)
@@ -158,19 +150,11 @@ def setup(base, data, f, bb):
         scale = drift[keep].median(0).values.clamp_min(1e-6)
         adaptive = (drift / (drift + scale)).clamp(0, 1)
         adaptive[f] = 1
-        mask = torch.zeros(data.num_nodes)
-        mask[np.union1d(f, k_hop_nodes(data, f, k=1))] = 1
-        uniform = mask[:, None].expand_as(adaptive).clone()
-        mean = hi[target].mean(0)
-        std = hi[target].std(0, unbiased=False).clamp_min(.1)
-        gen = torch.Generator().manual_seed(CFG['seed'])
-        directions = F.normalize(torch.randn(hi.shape[1] * hi.shape[2], CFG['slices'], generator=gen), dim=0)
         sig = signature(il, data.y.to(il.device))
         scales = {int(c): sig[select[y[select] == c]].std(0, unbiased=False).clamp_min(.1)
                   for c in np.unique(y[f])}
     return dict(target=target, select=select, util=util, f=f, fcal=fcal, keep=keep, hs=hs, hi=hi,
-                teacher=lg, teacher_iso=il, adaptive=adaptive, uniform=uniform, mean=mean, std=std,
-                directions=directions, scales=scales)
+                teacher=lg, teacher_iso=il, adaptive=adaptive, scales=scales)
 
 def observe(model, data, ctx):
     with torch.no_grad():
@@ -201,22 +185,6 @@ def feasible(s, b):
     return (all(abs(s['val_F1_' + a] - b['val_F1_' + a]) <= CFG['f1_tolerance'] + 1e-10
                 for a in ['micro', 'macro'])
             and s['validation_ce'] <= b['validation_ce'] * (1 + CFG['ce_increase']) + 1e-8)
-
-def covariates(data):
-    x = data.x.detach().cpu().double()
-    degree = np.column_stack([np.log1p(np.asarray(a.getnnz(axis=1)).ravel()) for a in data.raw_adjs.values()])
-    return torch.cat([torch.from_numpy(degree), x.norm(dim=1)[:, None],
-                      torch.log1p((x != 0).sum(1).double())[:, None], x.mean(1)[:, None]], 1)
-
-def weighted_quantile(values, weights, quantiles):
-    ordered, idx = values.sort(dim=0)
-    w = weights[:, None].expand_as(values).gather(0, idx)
-    pos = (w.cumsum(0) - .5 * w) / w.sum(0)
-    cols = []
-    for j in range(values.shape[1]):
-        pj, oj = pos[:, j], ordered[:, j]
-        cols.append(torch.from_numpy(np.interp(quantiles.numpy(), pj.numpy(), oj.numpy())))
-    return torch.stack(cols, 1)
 
 def prepare(data, ctx):
     y = data.y.cpu().numpy()
