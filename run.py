@@ -26,7 +26,7 @@ def main():
                     help='model seed and request seed (default: 0)')
     ap.add_argument('--ratio', type=float, default=0.1,
                     help='fraction of training nodes to delete')
-    ap.add_argument('--methods', default='base,retrain,mudre')
+    ap.add_argument('--methods', default='retrain,mudre')
     ap.add_argument('--out', default='runs')
     a = ap.parse_args()
     methods = [m.strip() for m in a.methods.split(',') if m.strip()]
@@ -40,8 +40,6 @@ def main():
     forget = select_forget(data, a.ratio, seed=a.seed)
     served = data.without_edges(forget)
     keep = np.setdiff1d(data.train_idx, forget)
-    with torch.no_grad():
-        base_logits = base(served.x, get_adjs(served, a.backbone))[0]
     print(f'{a.dataset}/{a.backbone} seed {a.seed} ratio {a.ratio:g}: '
           f'{len(forget)} nodes deleted (of {len(data.train_idx)} training nodes)')
 
@@ -61,18 +59,12 @@ def main():
             retrain_logits, served.y, forget, np.asarray(served.test_idx), seed=a.seed)
         out['methods']['retrain']['seconds'] = round(dt, 2)
 
-    if 'base' in methods:
-        out['methods']['base'] = summarize(base_logits, served, forget)
-        out['methods']['base']['MIA'] = mia_auc(
-            base_logits, served.y, forget, np.asarray(served.test_idx), seed=a.seed)
-
     if 'mudre' in methods:
         t0 = time.perf_counter()
         model, logits_np, record = mudre.run_unit(base, data, forget, a.backbone)
         dt = time.perf_counter() - t0
         logits = torch.from_numpy(logits_np)
-        out['methods']['mudre'] = summarize(logits, served, forget, retrain_logits,
-                                          base_logits)
+        out['methods']['mudre'] = summarize(logits, served, forget, retrain_logits)
         out['methods']['mudre']['MIA'] = mia_auc(
             logits, served.y, forget, np.asarray(served.test_idx), seed=a.seed)
         out['methods']['mudre']['seconds'] = round(dt, 2)
@@ -85,7 +77,7 @@ def main():
 
     print(f"{'method':9s} {'F1_mic':>7s} {'F1_mac':>7s} {'FA':>6s} {'D_FA':>6s} "
           f"{'MIA':>6s} {'D_MIA':>6s} {'sec':>7s}")
-    for name in ('retrain', 'base', 'mudre'):
+    for name in ('retrain', 'mudre'):
         m = out['methods'].get(name)
         if m is None:
             continue
